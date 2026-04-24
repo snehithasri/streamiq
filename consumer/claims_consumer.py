@@ -1,19 +1,12 @@
 import json
 import os
-from kafka import KafkaConsumer
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import col, when
+import pandas as pd
 import snowflake.connector
+from kafka import KafkaConsumer
 from dotenv import load_dotenv
+from pathlib import Path
 
-load_dotenv()
-
-# --- Spark Setup ---
-spark = SparkSession.builder \
-    .appName("StreamIQ-ClaimsProcessor") \
-    .getOrCreate()
-
-spark.sparkContext.setLogLevel("ERROR")
+load_dotenv(dotenv_path=Path(__file__).parent.parent / ".env")
 
 # --- Snowflake Setup ---
 conn = snowflake.connector.connect(
@@ -36,28 +29,26 @@ consumer = KafkaConsumer(
 )
 
 def process_batch(batch):
-    """Process a batch of claims with PySpark."""
-    df = spark.createDataFrame(batch)
+    """Process a batch of claims with pandas."""
+    df = pd.DataFrame(batch)
 
     # Flag high-value claims
-    df = df.withColumn(
-        "risk_flag",
-        when(col("claim_amount") > 10000, "HIGH")
-        .when(col("claim_amount") > 5000, "MEDIUM")
-        .otherwise("LOW")
-    )
+    df['risk_flag'] = pd.cut(
+        df['claim_amount'],
+        bins=[0, 5000, 10000, float('inf')],
+        labels=['LOW', 'MEDIUM', 'HIGH']
+    ).astype(str)
 
     # Flag duplicates
-    df = df.withColumn(
-        "duplicate_flag",
-        when(col("is_duplicate") == True, "DUPLICATE").otherwise("OK")
+    df['duplicate_flag'] = df['is_duplicate'].apply(
+        lambda x: 'DUPLICATE' if x else 'OK'
     )
 
-    return df.collect()
+    return df
 
-def insert_to_snowflake(rows):
-    """Insert processed rows into Snowflake."""
-    for row in rows:
+def insert_to_snowflake(df):
+    """Insert processed dataframe into Snowflake."""
+    for _, row in df.iterrows():
         cursor.execute("""
             INSERT INTO claims_stream (
                 claim_id, patient_id, provider_id, insurer,
@@ -65,10 +56,10 @@ def insert_to_snowflake(rows):
                 submitted_at, status, is_duplicate, risk_flag, duplicate_flag
             ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         """, (
-            row.claim_id, row.patient_id, row.provider_id, row.insurer,
-            row.procedure_code, row.diagnosis_code, row.claim_amount,
-            row.submitted_at, row.status, row.is_duplicate,
-            row.risk_flag, row.duplicate_flag
+            row['claim_id'], row['patient_id'], row['provider_id'], row['insurer'],
+            row['procedure_code'], row['diagnosis_code'], row['claim_amount'],
+            row['submitted_at'], row['status'], row['is_duplicate'],
+            row['risk_flag'], row['duplicate_flag']
         ))
     conn.commit()
 
@@ -80,11 +71,11 @@ def run():
         batch.append(claim)
         print(f"  📥 Received: {claim['claim_id']} | ${claim['claim_amount']} | {claim['status']}")
 
-        if len(batch) >= 10:  # Process in batches of 10
-            print(f"  ⚡ Processing batch of {len(batch)} claims with PySpark...")
-            processed = process_batch(batch)
-            insert_to_snowflake(processed)
-            print(f"  ❄️  Loaded {len(processed)} claims into Snowflake\n")
+        if len(batch) >= 10:
+            print(f"  ⚡ Processing batch of {len(batch)} claims...")
+            df = process_batch(batch)
+            insert_to_snowflake(df)
+            print(f"  ❄️  Loaded {len(df)} claims into Snowflake\n")
             batch = []
 
 if __name__ == "__main__":
